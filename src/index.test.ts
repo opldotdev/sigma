@@ -416,5 +416,50 @@ describe("Sigma Protocol", () => {
       assert.strictEqual(parsed.sig?.address, privateKey.toAddress());
       assert.strictEqual(parsed.verify(), true);
     });
+
+    it("refuses to sign when the target script ends in a truncated push", () => {
+      // OP_0 OP_RETURN, then a 2-byte push with no data: appending `01 7c`
+      // would be swallowed by that push
+      const tx = mkTx(Script.fromBinary([OP.OP_0, OP.OP_RETURN, 0x02]));
+      assert.throws(() => new Sigma(tx, 0, 0, 0).sign(privateKey), /truncated push/);
+    });
+
+    it("only accepts 01 7c as the | separator, not non-canonical pushes of |", () => {
+      const fields = [
+        ...pushStr("SIGMA"),
+        ...pushStr("BSM"),
+        ...pushStr(privateKey.toAddress()),
+        65, ...new Array(65).fill(1),
+        ...pushStr("0"),
+      ];
+      for (const pipe of [
+        [OP.OP_PUSHDATA1, 0x01, 0x7c],
+        [OP.OP_PUSHDATA2, 0x01, 0x00, 0x7c],
+        [OP.OP_PUSHDATA4, 0x01, 0x00, 0x00, 0x00, 0x7c],
+      ]) {
+        const script = Script.fromBinary([...p2pkhMap().toBinary(), ...pipe, ...fields]);
+        assert.strictEqual(new Sigma(mkTx(script), 0, 0, 0).getSigInstanceCount(), 0, toHex(pipe));
+      }
+      // the canonical form is a separator
+      const canonical = Script.fromBinary([...p2pkhMap().toBinary(), 0x01, 0x7c, ...fields]);
+      assert.strictEqual(new Sigma(mkTx(canonical), 0, 0, 0).getSigInstanceCount(), 1);
+    });
+
+    it("ignores a SIGMA push that has no separator before it", () => {
+      // Per the spec SIGMA must follow OP_RETURN or `|`. A bare "SIGMA" push in
+      // the base script is ordinary data, not an instance.
+      const base = Script.fromASM(`OP_0 OP_RETURN 616263 ${toHex(toArray("SIGMA"))} OP_1`);
+      const tx = mkTx(base);
+      assert.strictEqual(new Sigma(tx, 0, 0, 0).getSigInstanceCount(), 0);
+
+      const { signedTx } = new Sigma(tx, 0, 0, 0).sign(privateKey);
+      const parsedTx = roundTrip(signedTx);
+      const parsed = new Sigma(parsedTx, 0, 0, 0);
+      assert.strictEqual(parsed.getSigInstanceCount(), 1);
+      assert.strictEqual(parsed.verify(), true);
+      // the signature covers the whole base script, bare SIGMA push included
+      assert.deepStrictEqual(parsed.getDataHash(), new Sigma(mkTx(base), 0, 0, 0).getDataHash());
+      assert.strictEqual(new Sigma(parsedTx, 0, 1, 0).sig, null);
+    });
   });
 });

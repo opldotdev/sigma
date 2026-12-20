@@ -151,10 +151,13 @@ function tokenize(bytes: number[]): ScriptToken[] {
 const bytesEqual = (a: number[], b: number[]): boolean =>
 	a.length === b.length && a.every((v, i) => v === b[i]);
 
-/** OP_RETURN opcode, or a push of the single byte `|` (0x01 0x7c) */
+/**
+ * OP_RETURN opcode, or exactly the two bytes 0x01 0x7c (a direct one-byte
+ * push of `|`). Non-canonical pushes of `|` (OP_PUSHDATA1/2/4) are not
+ * separators.
+ */
 const isSeparator = (t: ScriptToken): boolean =>
-	(t.op === OP.OP_RETURN && t.data === undefined) ||
-	(t.data !== undefined && t.data.length === 1 && t.data[0] === PIPE);
+	t.op === OP.OP_RETURN || (t.op === 0x01 && t.data?.[0] === PIPE);
 
 /**
  * Locate every SIGMA instance in raw script bytes.
@@ -295,7 +298,16 @@ export class Sigma {
 		// Work on raw bytes: chunks/ASM of a script parsed from hex fold
 		// everything after OP_RETURN into one chunk.
 		const existingBytes = this.targetTxOut?.lockingScript.toBinary() ?? [];
-		const containsOpReturn = tokenize(existingBytes).some(
+		const existingTokens = tokenize(existingBytes);
+		const tokenizedEnd = existingTokens[existingTokens.length - 1]?.end ?? 0;
+		if (tokenizedEnd !== existingBytes.length) {
+			// A push that runs past the end of the script would swallow the
+			// appended separator, leaving a SIGMA no verifier can find.
+			throw new Error(
+				"SIGMA: cannot sign: the target output script ends in a truncated push",
+			);
+		}
+		const containsOpReturn = existingTokens.some(
 			(t) => t.op === OP.OP_RETURN && t.data === undefined,
 		);
 		const separator = containsOpReturn ? [0x01, PIPE] : [OP.OP_RETURN];
