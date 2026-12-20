@@ -71,122 +71,163 @@ export interface SignResponse extends Sig {
 	signedTx: Transaction;
 }
 
+/** A single opcode or push read directly from raw script bytes */
+type ScriptToken = {
+	/** opcode byte */
+	op: number;
+	/** offset of the opcode byte in the script */
+	start: number;
+	/** offset just past the end of this token (opcode + any push data) */
+	end: number;
+	/** push data, if this token is a push */
+	data?: number[];
+};
+
+/** Location of a SIGMA instance within raw script bytes */
+type SigmaLocation = {
+	/** offset of the separator (OP_RETURN or the `|` push) preceding SIGMA */
+	separatorStart: number;
+	/** offset just past the final SIGMA field (vin) */
+	end: number;
+	/** index of the "SIGMA" push in the token list */
+	sigmaTokenIndex: number;
+	algorithm: number[];
+	address: number[];
+	signature: number[];
+	vin: number[];
+};
+
+const SIGMA_BYTES = toArray(SIGMA_PREFIX, "utf8");
+const PIPE = 0x7c;
+
 /**
- * Parse SIGMA instances from a script using chunk-based parsing
- * Handles both standard format and OP_RETURN embedded format
+ * Walk raw script bytes opcode by opcode, respecting push boundaries.
+ *
+ * Unlike Script.fromBinary, this does not fold everything after OP_RETURN
+ * into a single chunk, so protocol data appended after an OP_RETURN (MAP,
+ * `|`, SIGMA, ...) stays addressable with exact byte offsets. A push that
+ * runs past the end of the script terminates the walk.
+ */
+function tokenize(bytes: number[]): ScriptToken[] {
+	const tokens: ScriptToken[] = [];
+	let pos = 0;
+	while (pos < bytes.length) {
+		const start = pos;
+		const op = bytes[pos++];
+		let len = -1;
+		if (op === OP.OP_0) {
+			len = 0;
+		} else if (op >= 0x01 && op <= 0x4b) {
+			len = op;
+		} else if (op === OP.OP_PUSHDATA1) {
+			if (pos + 1 > bytes.length) break;
+			len = bytes[pos];
+			pos += 1;
+		} else if (op === OP.OP_PUSHDATA2) {
+			if (pos + 2 > bytes.length) break;
+			len = bytes[pos] | (bytes[pos + 1] << 8);
+			pos += 2;
+		} else if (op === OP.OP_PUSHDATA4) {
+			if (pos + 4 > bytes.length) break;
+			len =
+				(bytes[pos] |
+					(bytes[pos + 1] << 8) |
+					(bytes[pos + 2] << 16) |
+					(bytes[pos + 3] << 24)) >>>
+				0;
+			pos += 4;
+		}
+		if (len === -1) {
+			tokens.push({ op, start, end: pos });
+			continue;
+		}
+		if (pos + len > bytes.length) break;
+		tokens.push({ op, start, end: pos + len, data: bytes.slice(pos, pos + len) });
+		pos += len;
+	}
+	return tokens;
+}
+
+const bytesEqual = (a: number[], b: number[]): boolean =>
+	a.length === b.length && a.every((v, i) => v === b[i]);
+
+/** OP_RETURN opcode, or a push of the single byte `|` (0x01 0x7c) */
+const isSeparator = (t: ScriptToken): boolean =>
+	(t.op === OP.OP_RETURN && t.data === undefined) ||
+	(t.data !== undefined && t.data.length === 1 && t.data[0] === PIPE);
+
+/**
+ * Locate every SIGMA instance in raw script bytes.
+ * An instance is a separator (OP_RETURN or `|`) followed by a push of
+ * "SIGMA" and four more pushes: algorithm, address, signature, vin.
+ */
+function locateSigmaInstances(bytes: number[]): SigmaLocation[] {
+	const tokens = tokenize(bytes);
+	const found: SigmaLocation[] = [];
+	for (let i = 0; i + 5 < tokens.length; i++) {
+		if (!isSeparator(tokens[i])) continue;
+		const sigmaToken = tokens[i + 1];
+		if (!sigmaToken.data || !bytesEqual(sigmaToken.data, SIGMA_BYTES)) continue;
+		const fields = tokens.slice(i + 2, i + 6);
+		if (fields.some((f) => f.data === undefined)) continue;
+		const [algorithm, address, signature, vin] = fields.map((f) => f.data as number[]);
+		found.push({
+			separatorStart: tokens[i].start,
+			end: tokens[i + 5].end,
+			sigmaTokenIndex: i + 1,
+			algorithm,
+			address,
+			signature,
+			vin,
+		});
+		i += 5; // skip past this instance's fields
+	}
+	return found;
+}
+
+/**
+ * Build a Script from raw bytes with one chunk per opcode/push (no folding
+ * after OP_RETURN), so the signed output keeps addressable chunks.
+ */
+function scriptFromBytes(bytes: number[]): Script {
+	const tokens = tokenize(bytes);
+	const script = new Script(
+		tokens.map((t) => (t.data === undefined ? { op: t.op } : { op: t.op, data: t.data })),
+	);
+	if (!bytesEqual(script.toBinary(), bytes)) {
+		throw new Error("SIGMA: signed script does not re-serialize to its own bytes");
+	}
+	return script;
+}
+
+/**
+ * Parse SIGMA instances from a script by walking its raw bytes
  */
 function parseSigmaInstances(script: Script, targetVout: number): Sig[] {
-	const instances: Sig[] = [];
-	const chunks = script.chunks;
-
-	for (let i = 0; i < chunks.length; i++) {
-		const chunk = chunks[i];
-
-		// Check for standard format: SIGMA as a separate data chunk
-		if (chunk.data && toUTF8(chunk.data) === SIGMA_PREFIX) {
-			// Standard format: SIGMA | algorithm | address | signature | vin
-			if (i + 4 < chunks.length) {
-				const algoChunk = chunks[i + 1];
-				const addrChunk = chunks[i + 2];
-				const sigChunk = chunks[i + 3];
-				const vinChunk = chunks[i + 4];
-
-				if (algoChunk?.data && addrChunk?.data && sigChunk?.data && vinChunk?.data) {
-					instances.push({
-						algorithm: toUTF8(algoChunk.data) as Algorithm,
-						address: toUTF8(addrChunk.data),
-						signature: toBase64(sigChunk.data),
-						vin: Number.parseInt(toUTF8(vinChunk.data), 10),
-						targetVout,
-					});
-					i += 4; // Skip past the SIGMA fields
-				}
-			}
-		}
-		// Check for OP_RETURN embedded format
-		else if (chunk.op === OP.OP_RETURN && chunk.data && chunk.data.length > 0) {
-			// Parse the OP_RETURN data as an inner script
-			try {
-				const innerScript = Script.fromBinary(chunk.data);
-				const innerChunks = innerScript.chunks;
-
-				for (let j = 0; j < innerChunks.length; j++) {
-					const innerChunk = innerChunks[j];
-
-					if (innerChunk.data && toUTF8(innerChunk.data) === SIGMA_PREFIX) {
-						// Found SIGMA in inner script
-						if (j + 4 < innerChunks.length) {
-							const algoChunk = innerChunks[j + 1];
-							const addrChunk = innerChunks[j + 2];
-							const sigChunk = innerChunks[j + 3];
-							const vinChunk = innerChunks[j + 4];
-
-							if (algoChunk?.data && addrChunk?.data && sigChunk?.data && vinChunk?.data) {
-								instances.push({
-									algorithm: toUTF8(algoChunk.data) as Algorithm,
-									address: toUTF8(addrChunk.data),
-									signature: toBase64(sigChunk.data),
-									vin: Number.parseInt(toUTF8(vinChunk.data), 10),
-									targetVout,
-								});
-								j += 4;
-							}
-						}
-					}
-				}
-			} catch {
-				// Failed to parse inner script, continue
-			}
-		}
-	}
-
-	return instances;
+	return locateSigmaInstances(script.toBinary()).map((loc) => ({
+		algorithm: toUTF8(loc.algorithm) as Algorithm,
+		address: toUTF8(loc.address),
+		signature: toBase64(loc.signature),
+		vin: Number.parseInt(toUTF8(loc.vin), 10),
+		targetVout,
+	}));
 }
 
 /**
- * Count SIGMA instances in a script using chunk-based parsing
+ * Count SIGMA instances in a script
  */
 function countSigmaInstances(script: Script): number {
-	return parseSigmaInstances(script, 0).length;
+	return locateSigmaInstances(script.toBinary()).length;
 }
 
 /**
- * Find the position of SIGMA in script chunks for data hash calculation
- * Returns the chunk index where SIGMA starts, or -1 if not found
+ * Find the position of a SIGMA instance in the script.
+ * Returns the index of the "SIGMA" push among the script's opcodes
+ * (walked from raw bytes), or -1 if not found
  */
 function findSigmaPosition(script: Script, instanceIndex: number): number {
-	const chunks = script.chunks;
-	let occurrences = 0;
-
-	for (let i = 0; i < chunks.length; i++) {
-		const chunk = chunks[i];
-
-		// Check for standard format
-		if (chunk.data && toUTF8(chunk.data) === SIGMA_PREFIX) {
-			if (occurrences === instanceIndex) {
-				return i;
-			}
-			occurrences++;
-		}
-		// Check for OP_RETURN embedded format
-		else if (chunk.op === OP.OP_RETURN && chunk.data && chunk.data.length > 0) {
-			try {
-				const innerScript = Script.fromBinary(chunk.data);
-				for (const innerChunk of innerScript.chunks) {
-					if (innerChunk.data && toUTF8(innerChunk.data) === SIGMA_PREFIX) {
-						if (occurrences === instanceIndex) {
-							return i; // Return the OP_RETURN chunk index
-						}
-						occurrences++;
-					}
-				}
-			} catch {
-				// Continue
-			}
-		}
-	}
-
-	return -1;
+	const loc = locateSigmaInstances(script.toBinary())[instanceIndex];
+	return loc ? loc.sigmaTokenIndex : -1;
 }
 
 export class Sigma {
@@ -251,22 +292,18 @@ export class Sigma {
 		const sigmaScript = Script.fromASM(signedAsm);
 		this._sig = sig;
 
-		let existingAsm = this.targetTxOut?.lockingScript.toASM();
-		const containsOpReturn = existingAsm?.split(" ").includes("OP_RETURN");
-		const separator = containsOpReturn ? "7c" : "OP_RETURN";
-
-		const existingSig = this.sig;
-		if (existingSig && this._sigmaInstance === this.getSigInstanceCount()) {
-			const scriptChunks = existingAsm?.split(" ") || [];
-			const sigIndex = this.getSigInstancePosition();
-			if (sigIndex !== -1) {
-				scriptChunks.splice(sigIndex, 5, ...signedAsm.split(" "));
-				existingAsm = scriptChunks.join(" ");
-			}
-		}
-
-		const newScriptAsm = `${existingAsm} ${separator} ${signedAsm}`;
-		const newScript = Script.fromASM(newScriptAsm);
+		// Work on raw bytes: chunks/ASM of a script parsed from hex fold
+		// everything after OP_RETURN into one chunk.
+		const existingBytes = this.targetTxOut?.lockingScript.toBinary() ?? [];
+		const containsOpReturn = tokenize(existingBytes).some(
+			(t) => t.op === OP.OP_RETURN && t.data === undefined,
+		);
+		const separator = containsOpReturn ? [0x01, PIPE] : [OP.OP_RETURN];
+		const newScript = scriptFromBytes([
+			...existingBytes,
+			...separator,
+			...sigmaScript.toBinary(),
+		]);
 
 		const signedTx = new Transaction(
 			this._transaction.version,
@@ -461,61 +498,17 @@ export class Sigma {
 		const outputScript =
 			this._transaction?.outputs[this._targetVout].lockingScript;
 
-		const chunks = outputScript.chunks;
-		let occurrences = 0;
-
-		// Find the SIGMA instance and calculate hash of data before it
-		for (let i = 0; i < chunks.length; i++) {
-			const chunk = chunks[i];
-
-			// Check for standard format: SIGMA as a separate data chunk
-			if (chunk.data && toUTF8(chunk.data) === SIGMA_PREFIX) {
-				if (occurrences === this._sigmaInstance) {
-					// Hash everything before the separator (pipe or OP_RETURN before SIGMA)
-					// The -1 accounts for the separator
-					const dataChunks = chunks.slice(0, i - 1);
-					const dataScript = new Script();
-					for (const c of dataChunks) {
-						if (c.op !== undefined && c.data === undefined) {
-							dataScript.writeOpCode(c.op);
-						} else if (c.data) {
-							dataScript.writeBin(c.data);
-						}
-					}
-					return Hash.sha256(dataScript.toBinary());
-				}
-				occurrences++;
-			}
-			// Check for OP_RETURN embedded format
-			else if (chunk.op === OP.OP_RETURN && chunk.data && chunk.data.length > 0) {
-				try {
-					const innerScript = Script.fromBinary(chunk.data);
-					for (const innerChunk of innerScript.chunks) {
-						if (innerChunk.data && toUTF8(innerChunk.data) === SIGMA_PREFIX) {
-							if (occurrences === this._sigmaInstance) {
-								// For OP_RETURN embedded format, hash everything before the OP_RETURN chunk
-								const dataChunks = chunks.slice(0, i);
-								const dataScript = new Script();
-								for (const c of dataChunks) {
-									if (c.op !== undefined && c.data === undefined) {
-										dataScript.writeOpCode(c.op);
-									} else if (c.data) {
-										dataScript.writeBin(c.data);
-									}
-								}
-								return Hash.sha256(dataScript.toBinary());
-							}
-							occurrences++;
-						}
-					}
-				} catch {
-					// Continue if inner script parsing fails
-				}
-			}
+		// Hash the raw script bytes before the separator (OP_RETURN or `|`)
+		// that precedes the selected SIGMA instance. Raw bytes are used because
+		// parsed chunks fold everything after OP_RETURN into one chunk.
+		const bytes = outputScript.toBinary();
+		const loc = locateSigmaInstances(bytes)[this._sigmaInstance];
+		if (loc) {
+			return Hash.sha256(bytes.slice(0, loc.separatorStart));
 		}
 
 		// If no SIGMA found, return the hash for the entire script
-		return Hash.sha256(outputScript.toBinary());
+		return Hash.sha256(bytes);
 	};
 
 	get targetTxOut(): TransactionOutput | null {
@@ -524,7 +517,7 @@ export class Sigma {
 
 	/**
 	 * Get the signature from the selected sigma instance
-	 * Uses chunk-based parsing to handle both standard and OP_RETURN embedded formats
+	 * Parses raw script bytes, so it works the same before and after a hex round trip
 	 */
 	get sig(): Sig | null {
 		const output = this._transaction.outputs[this._targetVout];

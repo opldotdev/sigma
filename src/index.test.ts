@@ -1,7 +1,7 @@
 import { describe, it, beforeAll, afterAll, mock } from "bun:test";
 import * as assert from "node:assert";
 import { Sigma, Algorithm } from "./";
-import { PrivateKey, Script, Transaction, type TransactionInput, type TransactionOutput, Utils } from "@bsv/sdk";
+import { OP, P2PKH, PrivateKey, Script, Transaction, type TransactionInput, type TransactionOutput, Utils } from "@bsv/sdk";
 
 const { toHex, toArray } = Utils;
 
@@ -316,5 +316,105 @@ describe("Sigma Protocol", () => {
     sigma2.setSigmaInstance(1);
     assert.strictEqual(sigma2.sig?.algorithm, Algorithm.BRC77);
     assert.strictEqual(sigma2.verify(), true);
+  });
+
+  describe("hex round trip (OPL-7486)", () => {
+    const pushStr = (str: string): number[] => {
+      const d = toArray(str, "utf8");
+      return [d.length, ...d];
+    };
+    const p2pkh = () => new P2PKH().lock(privateKey.toAddress());
+    // P2PKH + OP_RETURN MAP SET app test type post, built from raw bytes
+    const p2pkhMap = () =>
+      Script.fromBinary([
+        ...p2pkh().toBinary(),
+        OP.OP_RETURN,
+        ...pushStr("1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5"),
+        ...pushStr("SET"),
+        ...pushStr("app"),
+        ...pushStr("test"),
+        ...pushStr("type"),
+        ...pushStr("post"),
+      ]);
+    const mkTx = (lockingScript: Script) => {
+      const tx = new Transaction();
+      tx.addInput({
+        sourceTXID: "ab".repeat(32),
+        sourceOutputIndex: 1,
+        unlockingScript: new Script(),
+        sequence: 0xffffffff,
+      });
+      tx.addOutput({ lockingScript, satoshis: 1 });
+      return tx;
+    };
+    const roundTrip = (tx: Transaction) => Transaction.fromHex(tx.toHex());
+
+    it("verifies a | SIGMA after a MAP OP_RETURN once parsed from hex", () => {
+      const { signedTx } = new Sigma(mkTx(p2pkhMap()), 0, 0, 0).sign(privateKey);
+      const bytes = signedTx.outputs[0].lockingScript.toBinary();
+      // separator is the one-byte push of "|"
+      const sigmaAt = toHex(bytes).indexOf(`017c05${toHex(toArray("SIGMA"))}`);
+      assert.notStrictEqual(sigmaAt, -1);
+
+      assert.strictEqual(new Sigma(signedTx, 0, 0, 0).verify(), true);
+      const parsed = new Sigma(roundTrip(signedTx), 0, 0, 0);
+      assert.strictEqual(parsed.getSigInstanceCount(), 1);
+      assert.strictEqual(parsed.sig?.address, privateKey.toAddress());
+      assert.strictEqual(parsed.verify(), true);
+    });
+
+    it("verifies a BRC-77 | SIGMA after a MAP OP_RETURN once parsed from hex", () => {
+      const { signedTx } = new Sigma(mkTx(p2pkhMap()), 0, 0, 0).sign(privateKey, Algorithm.BRC77);
+      const parsed = new Sigma(roundTrip(signedTx), 0, 0, 0);
+      assert.strictEqual(parsed.sig?.algorithm, Algorithm.BRC77);
+      assert.strictEqual(parsed.verify(), true);
+    });
+
+    it("verifies OP_RETURN SIGMA on a plain P2PKH once parsed from hex", () => {
+      const { signedTx } = new Sigma(mkTx(p2pkh()), 0, 0, 0).sign(privateKey);
+      const parsed = new Sigma(roundTrip(signedTx), 0, 0, 0);
+      assert.strictEqual(parsed.getSigInstanceCount(), 1);
+      assert.strictEqual(parsed.verify(), true);
+      // data hash covers exactly the P2PKH bytes
+      assert.deepStrictEqual(parsed.getDataHash(), new Sigma(mkTx(p2pkh()), 0, 0, 0).getDataHash());
+    });
+
+    it("verifies multiple signatures, the second added after a hex round trip", () => {
+      const first = new Sigma(mkTx(p2pkhMap()), 0, 0, 0).sign(privateKey).signedTx;
+      const second = new Sigma(roundTrip(first), 0, 1, 0).sign(privateKey2).signedTx;
+      const parsedTx = roundTrip(second);
+
+      const s0 = new Sigma(parsedTx, 0, 0, 0);
+      assert.strictEqual(s0.getSigInstanceCount(), 2);
+      assert.strictEqual(s0.sig?.address, privateKey.toAddress());
+      assert.strictEqual(s0.verify(), true);
+
+      const s1 = new Sigma(parsedTx, 0, 1, 0);
+      assert.strictEqual(s1.sig?.address, privateKey2.toAddress());
+      assert.strictEqual(s1.verify(), true);
+      // second signature covers the first SIGMA instance
+      assert.deepStrictEqual(s1.getDataHash(), new Sigma(roundTrip(first), 0, 1, 0).getDataHash());
+    });
+
+    it("does not mistake 0x6a / SIGMA bytes inside a push for a separator", () => {
+      // A single push whose payload looks like "OP_RETURN SIGMA BSM a b c"
+      const fake = [
+        OP.OP_RETURN,
+        ...pushStr("SIGMA"),
+        ...pushStr("BSM"),
+        ...pushStr("addr"),
+        ...pushStr("sig"),
+        ...pushStr("0"),
+      ];
+      const script = Script.fromBinary([...p2pkh().toBinary(), OP.OP_RETURN, fake.length, ...fake]);
+      const tx = mkTx(script);
+      assert.strictEqual(new Sigma(tx, 0, 0, 0).getSigInstanceCount(), 0);
+
+      const { signedTx } = new Sigma(tx, 0, 0, 0).sign(privateKey);
+      const parsed = new Sigma(roundTrip(signedTx), 0, 0, 0);
+      assert.strictEqual(parsed.getSigInstanceCount(), 1);
+      assert.strictEqual(parsed.sig?.address, privateKey.toAddress());
+      assert.strictEqual(parsed.verify(), true);
+    });
   });
 });
