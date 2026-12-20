@@ -532,5 +532,43 @@ describe("Sigma Protocol", () => {
         assert.throws(() => new Sigma(mkTx(p2pkh()), 0, 1, 0).sign(privateKey), /cannot sign instance 1/);
       });
     });
+
+    describe("malformed SIGMA sections", () => {
+      const hdr = [OP.OP_0, OP.OP_RETURN, ...pushStr("SIGMA"), ...pushStr("BSM")];
+      const cases: Record<string, number[]> = {
+        "| (01 7c) in the address slot": [...hdr, 0x01, 0x7c, ...pushStr("sig"), ...pushStr("0")],
+        "OP_DUP in the address slot": [...hdr, OP.OP_DUP, ...pushStr("sig"), ...pushStr("0")],
+      };
+      for (const [name, bytes] of Object.entries(cases)) {
+        it(`${name}: not an instance; signing appends after |`, () => {
+          const base = Script.fromBinary(bytes);
+          const tx = mkTx(base);
+          assert.strictEqual(new Sigma(tx, 0, 0, 0).getSigInstanceCount(), 0);
+          assert.strictEqual(new Sigma(tx, 0, 0, 0).sig ?? null, null);
+
+          const { signedTx } = new Sigma(tx, 0, 0, 0).sign(privateKey);
+          const signedBytes = signedTx.outputs[0].lockingScript.toBinary();
+          // appended after a `|` separator, base bytes untouched
+          assert.deepStrictEqual(signedBytes.slice(0, bytes.length + 2), [...bytes, 0x01, 0x7c]);
+
+          for (const t of [signedTx, roundTrip(signedTx)]) {
+            const s = new Sigma(t, 0, 0, 0);
+            assert.strictEqual(s.getSigInstanceCount(), 1);
+            assert.strictEqual(s.sig?.address, privateKey.toAddress());
+            assert.deepStrictEqual(s.getDataHash(), new Sigma(mkTx(base), 0, 0, 0).getDataHash());
+            assert.strictEqual(s.verify(), true);
+          }
+
+          // replace targets the appended section, not the malformed header
+          const replaced = new Sigma(roundTrip(signedTx), 0, 0, 0).sign(privateKey2).signedTx;
+          const rb = replaced.outputs[0].lockingScript.toBinary();
+          assert.deepStrictEqual(rb.slice(0, bytes.length + 2), [...bytes, 0x01, 0x7c]);
+          const r = new Sigma(roundTrip(replaced), 0, 0, 0);
+          assert.strictEqual(r.getSigInstanceCount(), 1);
+          assert.strictEqual(r.sig?.address, privateKey2.toAddress());
+          assert.strictEqual(r.verify(), true);
+        });
+      }
+    });
   });
 });

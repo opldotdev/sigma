@@ -164,7 +164,8 @@ const isSeparator = (t: ScriptToken): boolean =>
 /**
  * Locate every SIGMA instance in raw script bytes.
  * An instance is a separator (OP_RETURN or `|`) followed by a push of
- * "SIGMA" and four more pushes: algorithm, address, signature, vin.
+ * "SIGMA" and four more data pushes, none of them a separator: algorithm,
+ * address, signature, vin. Matches @1sat/templates and go-sigma.
  */
 function locateSigmaInstances(bytes: number[]): SigmaLocation[] {
 	const tokens = tokenize(bytes);
@@ -174,7 +175,10 @@ function locateSigmaInstances(bytes: number[]): SigmaLocation[] {
 		const sigmaToken = tokens[i + 1];
 		if (!sigmaToken.data || !bytesEqual(sigmaToken.data, SIGMA_BYTES)) continue;
 		const fields = tokens.slice(i + 2, i + 6);
-		if (fields.some((f) => f.data === undefined)) continue;
+		// Each field must be a data push and must not itself be a separator.
+		// A malformed section is skipped; scanning resumes at the token after
+		// its separator, so a later valid section is still found.
+		if (fields.some((f) => f.data === undefined || isSeparator(f))) continue;
 		const [algorithm, address, signature, vin] = fields.map((f) => f.data as number[]);
 		found.push({
 			separatorStart: tokens[i].start,
