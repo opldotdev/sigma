@@ -91,6 +91,8 @@ type SigmaLocation = {
 	end: number;
 	/** index of the "SIGMA" push in the token list */
 	sigmaTokenIndex: number;
+	/** offset of the "SIGMA" push */
+	sigmaStart: number;
 	algorithm: number[];
 	address: number[];
 	signature: number[];
@@ -178,6 +180,7 @@ function locateSigmaInstances(bytes: number[]): SigmaLocation[] {
 			separatorStart: tokens[i].start,
 			end: tokens[i + 5].end,
 			sigmaTokenIndex: i + 1,
+			sigmaStart: sigmaToken.start,
 			algorithm,
 			address,
 			signature,
@@ -288,6 +291,17 @@ export class Sigma {
 	}
 
 	/**
+	 * The selected instance must exist (re-sign) or be the next one (append)
+	 */
+	private _assertSignableInstance(count: number = this.getSigInstanceCount()) {
+		if (this._sigmaInstance > count) {
+			throw new Error(
+				`SIGMA: cannot sign instance ${this._sigmaInstance}: the output has ${count} instance(s); sign an existing instance or instance ${count} to append`,
+			);
+		}
+	}
+
+	/**
 	 * Apply signature to transaction and update state
 	 * Common logic for both BSM and BRC-77 signing
 	 */
@@ -307,15 +321,28 @@ export class Sigma {
 				"SIGMA: cannot sign: the target output script ends in a truncated push",
 			);
 		}
-		const containsOpReturn = existingTokens.some(
-			(t) => t.op === OP.OP_RETURN && t.data === undefined,
-		);
-		const separator = containsOpReturn ? [0x01, PIPE] : [OP.OP_RETURN];
-		const newScript = scriptFromBytes([
-			...existingBytes,
-			...separator,
-			...sigmaScript.toBinary(),
-		]);
+
+		const instances = locateSigmaInstances(existingBytes);
+		this._assertSignableInstance(instances.length);
+		const sigmaBytes = sigmaScript.toBinary();
+		let newBytes: number[];
+		if (this._sigmaInstance < instances.length) {
+			// Re-sign an existing instance (e.g. replace a dummy signature):
+			// swap its SIGMA fields in place. Bytes before its separator, which
+			// are what its data hash covers, are unchanged.
+			const loc = instances[this._sigmaInstance];
+			newBytes = [
+				...existingBytes.slice(0, loc.sigmaStart),
+				...sigmaBytes,
+				...existingBytes.slice(loc.end),
+			];
+		} else {
+			// Append a new instance after a separator
+			const containsOpReturn = existingTokens.some((t) => t.op === OP.OP_RETURN);
+			const separator = containsOpReturn ? [0x01, PIPE] : [OP.OP_RETURN];
+			newBytes = [...existingBytes, ...separator, ...sigmaBytes];
+		}
+		const newScript = scriptFromBytes(newBytes);
 
 		const signedTx = new Transaction(
 			this._transaction.version,
@@ -356,11 +383,25 @@ export class Sigma {
 
 	/**
 	 * Sign with Sigma protocol
+	 *
+	 * The instance selected by `sigmaInstance` decides what happens:
+	 * - equal to the current instance count: a new instance is appended after
+	 *   a separator (OP_RETURN, or `|` if the script already has an OP_RETURN)
+	 * - less than the count: that existing instance is re-signed in place
+	 *   (e.g. replacing a dummy signature used for fee estimation). Only its
+	 *   SIGMA fields change; it still covers the bytes before its own separator
+	 * - greater than the count: throws
+	 *
+	 * Each instance signs every byte before its own separator, including all
+	 * earlier instances. Re-signing an earlier instance therefore invalidates
+	 * every later instance on the same output; re-sign those afterwards, in order.
+	 *
 	 * @param privateKey - a @bsv/sdk PrivateKey
 	 * @param algorithm - signing algorithm (default: BSM)
 	 * @param verifier - for BRC77, optional public key of specific verifier (omit for anyone-can-verify)
 	 */
 	sign(privateKey: PrivateKey, algorithm: Algorithm = Algorithm.BSM, verifier?: PublicKey): SignResponse {
+		this._assertSignableInstance();
 		const message = this.getMessageHash();
 
 		if (algorithm === Algorithm.BRC77) {
@@ -400,6 +441,7 @@ export class Sigma {
 		keyHost: string,
 		authToken?: AuthToken,
 	): Promise<SignResponse> {
+		this._assertSignableInstance();
 		const headers = authToken
 			? {
 					[authToken.key]: authToken.value,

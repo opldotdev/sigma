@@ -461,5 +461,76 @@ describe("Sigma Protocol", () => {
       assert.deepStrictEqual(parsed.getDataHash(), new Sigma(mkTx(base), 0, 0, 0).getDataHash());
       assert.strictEqual(new Sigma(parsedTx, 0, 1, 0).sig, null);
     });
+
+    describe("multiple instances", () => {
+      const privateKey3 = PrivateKey.fromHex("33".repeat(32));
+      const dummyKey = PrivateKey.fromHex("44".repeat(32));
+
+      const expectInstances = (tx: Transaction, keys: PrivateKey[]) => {
+        for (const [label, t] of [["in memory", tx], ["after hex", roundTrip(tx)]] as const) {
+          assert.strictEqual(new Sigma(t, 0, 0, 0).getSigInstanceCount(), keys.length, label);
+          keys.forEach((key, i) => {
+            const s = new Sigma(t, 0, i, 0);
+            assert.strictEqual(s.sig?.address, key.toAddress(), `${label} #${i}`);
+            assert.strictEqual(s.verify(), true, `${label} #${i}`);
+          });
+        }
+      };
+
+      it("signs and verifies 2 and 3 instances with different keys", () => {
+        for (const base of [p2pkh(), p2pkhMap()]) {
+          const t1 = new Sigma(mkTx(base), 0, 0, 0).sign(privateKey).signedTx;
+          const t2 = new Sigma(t1, 0, 1, 0).sign(privateKey2).signedTx;
+          expectInstances(t2, [privateKey, privateKey2]);
+          const t3 = new Sigma(t2, 0, 2, 0).sign(privateKey3).signedTx;
+          expectInstances(t3, [privateKey, privateKey2, privateKey3]);
+        }
+      });
+
+      it("replaces a dummy instance 0 in place on a 2-instance output", () => {
+        const t1 = new Sigma(mkTx(p2pkhMap()), 0, 0, 0).sign(dummyKey).signedTx;
+        const t2 = new Sigma(t1, 0, 1, 0).sign(privateKey2).signedTx;
+        const before = t2.outputs[0].lockingScript.toBinary();
+
+        const resign0 = new Sigma(roundTrip(t2), 0, 0, 0);
+        const dataHash0 = resign0.getDataHash();
+        const t3 = resign0.sign(privateKey).signedTx;
+        const after = t3.outputs[0].lockingScript.toBinary();
+
+        // replaced, not appended; same length since only the key changed
+        assert.strictEqual(new Sigma(t3, 0, 0, 0).getSigInstanceCount(), 2);
+        assert.strictEqual(after.length, before.length);
+        // bytes before instance 0's separator are untouched
+        assert.deepStrictEqual(new Sigma(t3, 0, 0, 0).getDataHash(), dataHash0);
+        for (const t of [t3, roundTrip(t3)]) {
+          const s0 = new Sigma(t, 0, 0, 0);
+          assert.strictEqual(s0.sig?.address, privateKey.toAddress());
+          assert.strictEqual(s0.verify(), true);
+          // instance 1 signed the old instance 0 bytes, so it no longer verifies
+          const s1 = new Sigma(t, 0, 1, 0);
+          assert.strictEqual(s1.sig?.address, privateKey2.toAddress());
+          assert.strictEqual(s1.verify(), false);
+        }
+
+        // re-signing the later instance afterwards makes both valid again
+        const t4 = new Sigma(roundTrip(t3), 0, 1, 0).sign(privateKey2).signedTx;
+        expectInstances(t4, [privateKey, privateKey2]);
+      });
+
+      it("replaces with a different algorithm and signature length", () => {
+        const t1 = new Sigma(mkTx(p2pkh()), 0, 0, 0).sign(dummyKey).signedTx;
+        const t2 = new Sigma(t1, 0, 0, 0).sign(privateKey, Algorithm.BRC77).signedTx;
+        const parsed = new Sigma(roundTrip(t2), 0, 0, 0);
+        assert.strictEqual(parsed.getSigInstanceCount(), 1);
+        assert.strictEqual(parsed.sig?.algorithm, Algorithm.BRC77);
+        assert.strictEqual(parsed.verify(), true);
+      });
+
+      it("throws when the instance is past the next one", () => {
+        const t1 = new Sigma(mkTx(p2pkh()), 0, 0, 0).sign(privateKey).signedTx;
+        assert.throws(() => new Sigma(t1, 0, 2, 0).sign(privateKey2), /cannot sign instance 2/);
+        assert.throws(() => new Sigma(mkTx(p2pkh()), 0, 1, 0).sign(privateKey), /cannot sign instance 1/);
+      });
+    });
   });
 });
